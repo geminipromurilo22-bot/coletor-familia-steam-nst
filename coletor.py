@@ -1,15 +1,15 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-Coletor de promoções de jogos.
+Coletor de promoções de jogos com ativação/chave Steam.
 
 Fontes:
   - CheapShark (API JSON, preços em USD convertidos para BRL via AwesomeAPI)
-  - Nuuvem     (scraping best-effort; pode bloquear robôs)
-  - Hype Games (scraping dos <product-card-component data-product="...">)
+  - Nuuvem     (scraping best-effort; filtra chaves/ativações Steam)
+  - Hype Games (scraping dos <product-card-component data-product="...">; filtra chaves/ativações Steam)
 
 Saída: ofertas.json (na mesma pasta deste script) com:
-  { "updatedAt": "<ISO 8601 UTC>", "items": [ {id, title, store, normalPriceBrl,
+  { "updatedAt": "<ISO 8601 UTC>", "items": [ {id, title, store, drm, normalPriceBrl,
     salePriceBrl, savings, url, thumb}, ... ] }
 
 Uso:
@@ -27,6 +27,7 @@ import os
 import re
 import sys
 import time
+import unicodedata
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -53,8 +54,43 @@ NUUVEM_BASE = "https://www.nuuvem.com"
 HYPE_URL = "https://hype.games/br/promocoes"
 HYPE_BASE = "https://hype.games"
 
+NON_STEAM_CHEAPSHARK_STORES = {"7", "8", "13", "25", "30", "31"}
+
+BLOCKED_PHRASES = (
+    "gift card",
+    "cartao presente",
+    "cartão presente",
+    "google play",
+    "play store",
+    "psn",
+    "playstation",
+    "xbox",
+    "nintendo",
+    "eshop",
+    "roblox",
+    "robux",
+    "free fire",
+    "valorant",
+    "riot",
+    "ea app",
+    "ea play",
+    "origin",
+    "ubisoft connect",
+    "uplay",
+    "ubisoft+",
+    "epic games",
+    "gog.com",
+    "gog",
+    "battle.net",
+    "battlenet",
+    "rockstar games launcher",
+    "rockstar social club",
+    "microsoft store",
+)
+
 FALLBACK_USD_BRL = 5.80
 REQUEST_TIMEOUT = 20  # segundos
+PAGE_CHECK_TIMEOUT = 10  # segundos para checar página do produto
 LOOP_INTERVAL = 3600  # segundos
 OUTPUT_FILE = Path(__file__).resolve().parent / "ofertas.json"
 
@@ -68,6 +104,7 @@ BROWSER_HEADERS = {
 }
 
 PRICE_RE = re.compile(r"R\$\s*([\d\.]+,\d{2}|\d+(?:,\d{2})?)")
+_PAGE_STEAM_CACHE: dict[str, bool] = {}
 
 
 # --------------------------------------------------------------------------- #
@@ -80,6 +117,75 @@ def info(msg: str) -> None:
 
 def warn(msg: str) -> None:
     print(f"[AVISO] {msg}", flush=True)
+
+
+def norm_text(text: str | None) -> str:
+    if not text:
+        return ""
+    s = unicodedata.normalize("NFD", str(text).lower())
+    s = "".join(ch for ch in s if unicodedata.category(ch) != "Mn")
+    return re.sub(r"\s+", " ", s).strip()
+
+
+def contains_blocked_term(text: str | None) -> bool:
+    n = norm_text(text)
+    if not n:
+        return False
+    for phrase in BLOCKED_PHRASES:
+        p_norm = norm_text(phrase)
+        if re.search(rf"(?<![a-z0-9]){re.escape(p_norm)}(?![a-z0-9])", n):
+            return True
+    return False
+
+
+def has_steam_mention(text: str | None) -> bool:
+    n = norm_text(text)
+    if not n:
+        return False
+    return bool(re.search(r"(?<![a-z0-9])steam(?![a-z0-9])", n))
+
+
+def is_steam_key_item(
+    title: str,
+    store: str = "",
+    url: str = "",
+    drm: str = "",
+    extra_text: str = "",
+) -> bool:
+    if contains_blocked_term(title) or contains_blocked_term(store) or contains_blocked_term(url) or contains_blocked_term(drm):
+        return False
+    if drm and norm_text(drm) != "steam" and not has_steam_mention(drm):
+        return False
+    if extra_text:
+        return has_steam_mention(extra_text) and not contains_blocked_term(extra_text)
+    return True
+
+
+def check_product_page_steam(url: str) -> bool:
+    """Consulta a página do produto em lojas terceiras para verificar menção a Steam."""
+    if not url:
+        return False
+    if url in _PAGE_STEAM_CACHE:
+        return _PAGE_STEAM_CACHE[url]
+    try:
+        resp = requests.get(url, headers=BROWSER_HEADERS, timeout=PAGE_CHECK_TIMEOUT)
+        if resp.status_code != 200:
+            _PAGE_STEAM_CACHE[url] = False
+            return False
+        soup = BeautifulSoup(resp.text, "html.parser")
+        body_text = norm_text(soup.get_text(" ", strip=True))
+        # Evita falsos positivos de rodapé/header genérico exigindo contexto de ativação/plataforma/DRM
+        has_steam_context = bool(
+            re.search(
+                r"(ativacao|ativação|drm|plataforma|resgate|steam key|chave steam|codigo steam|código steam).{0,80}steam|steam.{0,80}(ativacao|ativação|drm|plataforma|resgate|key|chave)",
+                body_text,
+            )
+        )
+        _PAGE_STEAM_CACHE[url] = has_steam_context
+        return has_steam_context
+    except Exception:  # noqa: BLE001
+        _PAGE_STEAM_CACHE[url] = False
+        return False
 
 
 def to_float(value: Any, default: float | None = None) -> float | None:
@@ -116,11 +222,13 @@ def build_item(
     savings: float,
     url: str,
     thumb: str,
+    drm: str = "Steam",
 ) -> dict[str, Any]:
     return {
         "id": item_id,
         "title": title,
         "store": store,
+        "drm": drm,
         "normalPriceBrl": round(normal_brl, 2),
         "salePriceBrl": round(sale_brl, 2),
         "savings": round(savings, 2),  # percentual de 0 a 100
@@ -174,7 +282,6 @@ def get_cheapshark_stores() -> dict[str, str]:
 
 
 def collect_cheapshark(usd_brl: float) -> list[dict[str, Any]]:
-    # A API recusa (HTTP 400) o User-Agent genérico do requests.
     resp = requests.get(
         CHEAPSHARK_DEALS_URL, headers=BROWSER_HEADERS, timeout=REQUEST_TIMEOUT
     )
@@ -193,20 +300,34 @@ def collect_cheapshark(usd_brl: float) -> list[dict[str, Any]]:
             title = (d.get("title") or "").strip()
             if sale_usd is None or normal_usd is None or not deal_id or not title:
                 continue
+
+            store_id = str(d.get("storeID", "")).strip()
+            if store_id in NON_STEAM_CHEAPSHARK_STORES:
+                continue
+
+            steam_app_id = str(d.get("steamAppID") or "").strip()
+            if store_id != "1" and (not steam_app_id or steam_app_id in ("null", "0")):
+                continue
+
+            store_name = stores.get(store_id) or f"CheapShark #{store_id}"
+            if not is_steam_key_item(title=title, store=store_name, drm="Steam"):
+                continue
+
             savings = to_float(d.get("savings"), None)
             if savings is None:
                 savings = calc_savings(normal_usd, sale_usd)
-            store_id = str(d.get("storeID", ""))
+
             items.append(
                 build_item(
                     item_id=f"cheapshark-{deal_id}",
                     title=title,
-                    store=stores.get(store_id) or f"CheapShark #{store_id}",
+                    store=store_name,
                     normal_brl=normal_usd * usd_brl,
                     sale_brl=sale_usd * usd_brl,
                     savings=savings,
                     url=CHEAPSHARK_REDIRECT_URL + quote(str(deal_id), safe="%"),
                     thumb=d.get("thumb") or "",
+                    drm="Steam",
                 )
             )
         except Exception as exc:  # noqa: BLE001 - ignora só o item problemático
@@ -246,8 +367,15 @@ def collect_hype() -> list[dict[str, Any]]:
             sale = to_float(p.get("currentPrice"))
             normal = to_float(p.get("originalPrice"))
             title = (p.get("name") or "").strip()
-            # 'discount' e 'hasPromotion' vêm inconsistentes; calculamos nós mesmos.
             if not title or sale is None or normal is None or sale < 0 or normal <= sale:
+                continue
+
+            product_url = absolute_url(p.get("link"), HYPE_BASE)
+            raw_json_str = json.dumps(p, ensure_ascii=False)
+            if contains_blocked_term(title) or contains_blocked_term(product_url) or contains_blocked_term(raw_json_str):
+                continue
+
+            if not check_product_page_steam(product_url):
                 continue
 
             items.append(
@@ -258,17 +386,17 @@ def collect_hype() -> list[dict[str, Any]]:
                     normal_brl=normal,
                     sale_brl=sale,
                     savings=calc_savings(normal, sale),
-                    url=absolute_url(p.get("link"), HYPE_BASE),
+                    url=product_url,
                     thumb=absolute_url(p.get("image"), HYPE_BASE),
+                    drm="Steam",
                 )
             )
         except Exception as exc:  # noqa: BLE001
             warn(f"Hype Games: card ignorado ({exc}).")
 
     if not items:
-        warn("Hype Games: cards encontrados, mas nenhum com desconto válido.")
+        warn("Hype Games: nenhum item Steam confirmado encontrado.")
     return items
-
 
 
 # --------------------------------------------------------------------------- #
@@ -331,7 +459,6 @@ def collect_nuuvem() -> list[dict[str, Any]]:
             container = _nuuvem_find_container(a)
             if container is None:
                 continue
-            # Evita blocos que agrupam vários produtos diferentes.
             links = {
                 (x.get("href") or "").split("?")[0]
                 for x in container.select('a[href*="/item/"]')
@@ -352,6 +479,12 @@ def collect_nuuvem() -> list[dict[str, Any]]:
             if not title:
                 continue
 
+            if contains_blocked_term(title) or contains_blocked_term(url) or contains_blocked_term(text):
+                continue
+
+            if not check_product_page_steam(url):
+                continue
+
             thumb = ""
             if img is not None:
                 thumb = img.get("src") or ""
@@ -369,15 +502,15 @@ def collect_nuuvem() -> list[dict[str, Any]]:
                     savings=calc_savings(normal, sale),
                     url=url,
                     thumb=absolute_url(thumb, NUUVEM_BASE),
+                    drm="Steam",
                 )
             )
         except Exception as exc:  # noqa: BLE001
             warn(f"Nuuvem: item ignorado ({exc}).")
 
     if not items:
-        warn("Nuuvem: HTML recebido, mas não foi possível extrair ofertas (layout mudou?).")
+        warn("Nuuvem: nenhum item Steam confirmado encontrado.")
     return items
-
 
 
 # --------------------------------------------------------------------------- #
@@ -388,7 +521,7 @@ def safe_collect(name: str, func, *args) -> list[dict[str, Any]]:
     """Executa um coletor isolado: qualquer erro vira aviso e lista vazia."""
     try:
         items = func(*args)
-        info(f"{name}: {len(items)} oferta(s) coletada(s).")
+        info(f"{name}: {len(items)} oferta(s) Steam coletada(s).")
         return items
     except Exception as exc:  # noqa: BLE001
         warn(f"{name}: falha na coleta ({type(exc).__name__}: {exc}). Continuando.")
@@ -406,8 +539,8 @@ def existing_item_count(path: Path) -> int:
 def save_output(items: list[dict[str, Any]]) -> str | None:
     """Grava o ofertas.json e devolve o JSON gravado (None se manteve o anterior)."""
     if not items and existing_item_count(OUTPUT_FILE) > 0:
-        warn("Nenhuma oferta coletada; mantendo o ofertas.json anterior.")
-        return
+        warn("Nenhuma oferta Steam coletada; mantendo o ofertas.json anterior.")
+        return None
 
     payload = {
         "updatedAt": datetime.now(timezone.utc).isoformat(timespec="seconds"),
@@ -453,7 +586,7 @@ def publish_gist(json_str: str) -> None:
 
 
 def run_once() -> None:
-    info("Iniciando coleta...")
+    info("Iniciando coleta (somente chaves/ativações Steam)...")
     usd_brl = get_usd_brl()
 
     items: list[dict[str, Any]] = []
@@ -467,7 +600,7 @@ def run_once() -> None:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Coletor de promoções de jogos.")
+    parser = argparse.ArgumentParser(description="Coletor de promoções de jogos Steam.")
     parser.add_argument(
         "--once",
         action="store_true",
@@ -495,4 +628,3 @@ def main() -> int:
 
 if __name__ == "__main__":
     sys.exit(main())
-
